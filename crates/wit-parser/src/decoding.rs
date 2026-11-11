@@ -686,6 +686,10 @@ impl WitPackageDecoder<'_> {
             ComponentEntityType::Instance(_) => self
                 .decode_world_instance(name, item, package)
                 .with_context(|| format!("failed to decode WIT from export `{name}`"))?,
+            // Like core module and component imports, these exports have no WIT
+            // world item. Omitting their definitions does not omit validation
+            // or any functions and instances exported alongside them.
+            ComponentEntityType::Module(_) | ComponentEntityType::Component(_) => return Ok(()),
             _ => {
                 bail!("component export `{name}` was not a function or instance")
             }
