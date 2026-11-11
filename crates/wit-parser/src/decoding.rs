@@ -287,7 +287,7 @@ impl ComponentInfo {
         Ok((resolve, package))
     }
 
-    fn decode_component(&self) -> Result<(Resolve, WorldId)> {
+    fn decode_component(&self, options: &DecodeOptions) -> Result<(Resolve, WorldId)> {
         assert!(self.is_wit_package().is_none());
         let mut decoder = WitPackageDecoder::new(&self.types);
         // Note that this name is arbitrarily chosen. We may one day perhaps
@@ -329,7 +329,7 @@ impl ComponentInfo {
                     decoder.decode_component_import(name, i, world, &mut fields)?
                 }
                 Extern::Export(e) => {
-                    decoder.decode_component_export(name, e, world, &mut fields)?
+                    decoder.decode_component_export(name, e, world, &mut fields, options)?
                 }
             }
         }
@@ -376,25 +376,58 @@ impl DecodedWasm {
 
 /// Decode for incremental reading
 pub fn decode_reader(reader: impl Read) -> Result<DecodedWasm> {
-    let info = ComponentInfo::from_reader(reader)?;
+    DecodeOptions::default().decode_reader(reader)
+}
 
-    if let Some(version) = info.is_wit_package() {
-        match version {
-            WitEncodingVersion::V1 => {
-                log::debug!("decoding a v1 WIT package encoded as wasm");
-                let (resolve, pkg) = info.decode_wit_v1_package()?;
-                Ok(DecodedWasm::WitPackage(resolve, pkg))
+/// Options for extracting an interface from a WebAssembly component.
+#[derive(Default, Clone, Debug)]
+pub struct DecodeOptions {
+    component_type_exports: bool,
+}
+
+impl DecodeOptions {
+    /// Retain directly exported value types and resources in the decoded world.
+    ///
+    /// This is disabled by default because WIT cannot express world type exports.
+    /// Enabling it produces a [`Resolve`] whose root [`World::exports`] may contain
+    /// [`WorldItem::Type`] entries, including aliases. It is intended for consumers
+    /// that generate bindings directly from components and handle these entries.
+    /// Such a resolve must not be passed to WIT printers, encoders, or other
+    /// consumers that assume worlds only export functions and interfaces.
+    ///
+    /// This option does not change decoding of binary-encoded WIT packages.
+    pub fn component_type_exports(&mut self, enable: bool) -> &mut Self {
+        self.component_type_exports = enable;
+        self
+    }
+
+    /// Decode an in-memory binary with these options.
+    pub fn decode(&self, bytes: &[u8]) -> Result<DecodedWasm> {
+        self.decode_reader(bytes)
+    }
+
+    /// Decode a binary from a reader with these options.
+    pub fn decode_reader(&self, reader: impl Read) -> Result<DecodedWasm> {
+        let info = ComponentInfo::from_reader(reader)?;
+
+        if let Some(version) = info.is_wit_package() {
+            match version {
+                WitEncodingVersion::V1 => {
+                    log::debug!("decoding a v1 WIT package encoded as wasm");
+                    let (resolve, pkg) = info.decode_wit_v1_package()?;
+                    Ok(DecodedWasm::WitPackage(resolve, pkg))
+                }
+                WitEncodingVersion::V2 => {
+                    log::debug!("decoding a v2 WIT package encoded as wasm");
+                    let (resolve, pkg) = info.decode_wit_v2_package()?;
+                    Ok(DecodedWasm::WitPackage(resolve, pkg))
+                }
             }
-            WitEncodingVersion::V2 => {
-                log::debug!("decoding a v2 WIT package encoded as wasm");
-                let (resolve, pkg) = info.decode_wit_v2_package()?;
-                Ok(DecodedWasm::WitPackage(resolve, pkg))
-            }
+        } else {
+            log::debug!("inferring the WIT of a concrete component");
+            let (resolve, world) = info.decode_component(self)?;
+            Ok(DecodedWasm::Component(resolve, world))
         }
-    } else {
-        log::debug!("inferring the WIT of a concrete component");
-        let (resolve, world) = info.decode_component()?;
-        Ok(DecodedWasm::Component(resolve, world))
     }
 }
 
@@ -673,6 +706,7 @@ impl WitPackageDecoder<'_> {
         item: &ComponentItem,
         world: WorldId,
         package: &mut PackageFields<'a>,
+        options: &DecodeOptions,
     ) -> Result<()> {
         log::debug!("decoding component export `{name}`");
         let (name, item) = match item.ty {
@@ -686,6 +720,21 @@ impl WitPackageDecoder<'_> {
             ComponentEntityType::Instance(_) => self
                 .decode_world_instance(name, item, package)
                 .with_context(|| format!("failed to decode WIT from export `{name}`"))?,
+            ComponentEntityType::Type {
+                referenced: ComponentAnyTypeId::Defined(_) | ComponentAnyTypeId::Resource(_),
+                ..
+            } if options.component_type_exports => {
+                let id = self
+                    .register_type_export(name, item, TypeOwner::World(world))
+                    .with_context(|| format!("failed to decode type from export `{name}`"))?;
+                (
+                    WorldKey::Name(name.to_string()),
+                    WorldItem::Type {
+                        id,
+                        span: Default::default(),
+                    },
+                )
+            }
             _ => {
                 bail!("component export `{name}` was not a function or instance")
             }
